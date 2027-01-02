@@ -7673,16 +7673,17 @@ def test_s3_list_object_versions_rolls_up_prefixes(s3):
 def test_s3_list_object_versions_pages_with_a_delimiter(s3):
     """Versions and common prefixes share the key order, so pages skip and repeat nothing."""
     bkt = _bucket(s3, versioned=True)
-    for key in ("a", "b/1", "b/2", "c", "d/1", "e"):
+    for key in ("a", "b/1", "b/2", "c", "d/1", "e", "b/1", "c"):
         s3.put_object(Bucket=bkt, Key=key, Body=b"x")
+    s3.delete_object(Bucket=bkt, Key="d/1")  # its versions still make d/ a common prefix
 
     def listed(page):
         return [v["Key"] for v in page.get("Versions", [])] + [p["Prefix"] for p in page.get("CommonPrefixes", [])]
 
     for size, pages in (
-        (1, [["a"], ["b/"], ["c"], ["d/"], ["e"]]),
-        (2, [["a", "b/"], ["c", "d/"], ["e"]]),
-        (3, [["a", "c", "b/"], ["e", "d/"]]),
+        (1, [["a"], ["b/"], ["c"], ["c"], ["d/"], ["e"]]),
+        (2, [["a", "b/"], ["c", "c"], ["e", "d/"]]),
+        (3, [["a", "c", "b/"], ["c", "e", "d/"]]),
     ):
         listing = s3.get_paginator("list_object_versions").paginate(
             Bucket=bkt, Delimiter="/", PaginationConfig={"PageSize": size})
@@ -7693,9 +7694,9 @@ def test_s3_list_object_versions_pages_with_a_delimiter(s3):
     assert page["NextKeyMarker"] == "b/"
     assert "NextVersionIdMarker" not in page
     # A marker inside a common prefix does not list that prefix again.
-    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", KeyMarker="b/1")) == ["c", "e", "d/"]
+    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", KeyMarker="b/1")) == ["c", "c", "e", "d/"]
     # The delimiter groups only what comes after the prefix.
-    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", Prefix="b/")) == ["b/1", "b/2"]
+    assert listed(s3.list_object_versions(Bucket=bkt, Delimiter="/", Prefix="b/")) == ["b/1", "b/1", "b/2"]
     # More keys under the common prefix that a page ends on do not make another page.
     page = s3.list_object_versions(Bucket=bkt, Delimiter="/", Prefix="b", MaxKeys=1)
     assert (listed(page), page["IsTruncated"]) == (["b/"], False)
@@ -7712,9 +7713,11 @@ def test_s3_list_object_versions_pages_past_a_null_version(s3):
         return [v["Key"] for page in pages for v in page["Versions"]]
 
     assert listed() == ["a", "b", "c"]
-    s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Enabled"})
-    s3.put_object(Bucket=bkt, Key="b", Body=b"y")
-    assert listed() == ["a", "b", "b", "c"]
+    # The null version of b is its older version first, then its newer one.
+    for status in ("Enabled", "Suspended"):
+        s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": status})
+        s3.put_object(Bucket=bkt, Key="b", Body=b"y")
+        assert listed() == ["a", "b", "b", "c"]
 
 
 def test_s3_copy_object_applies_canned_acl(s3):
